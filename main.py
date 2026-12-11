@@ -2,6 +2,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 from domain import MigrationDomain
 from solver import MigrationSolver
+from validation import run_validation
 
 
 def run_weather_scenarios(nx=100, ny=100):
@@ -14,15 +15,15 @@ def run_weather_scenarios(nx=100, ny=100):
     rho0 = domain.initial_density()
     solver = MigrationSolver(domain, diffusion_coeff=8.0, cfl=0.8)
 
-    # Scenario 1: Favorable NW Cold Front
+    # Scenario 1: Data-Calibrated NW Cold Front
     u1, v1, _, _ = domain.compute_velocity_field(
-        bird_airspeed=28.0, heading_deg=228.0, wind_u=-6.0, wind_v=-10.0, drift_alpha=0.65
+        bird_airspeed=36.0, heading_deg=222.0, wind_u=-8.0, wind_v=-12.0, drift_alpha=0.55
     )
     snaps1, diag1 = solver.solve(rho0, u1, v1, t_end=9.0, save_times=(0.0, 6.0, 9.0))
 
     # Scenario 2: Strong Westerly Crosswind pushing birds toward the Atlantic Coast
     u2, v2, _, _ = domain.compute_velocity_field(
-        bird_airspeed=28.0, heading_deg=225.0, wind_u=+14.0, wind_v=-8.0, drift_alpha=0.75
+        bird_airspeed=36.0, heading_deg=220.0, wind_u=+16.0, wind_v=-6.0, drift_alpha=0.75, coastal_repulsion=38.0
     )
     snaps2, diag2 = solver.solve(rho0, u2, v2, t_end=9.0, save_times=(0.0, 6.0, 9.0))
 
@@ -46,7 +47,7 @@ def run_weather_scenarios(nx=100, ny=100):
         ax.quiver(
             domain.X[::skip, ::skip], domain.Y[::skip, ::skip],
             u_f[::skip, ::skip], v_f[::skip, ::skip],
-            color="black", alpha=0.45, scale=650
+            color="black", alpha=0.45, scale=750
         )
         ax.set_title(title, fontweight="bold")
         ax.set_xlabel("East-West Distance [km]")
@@ -63,7 +64,6 @@ def run_weather_scenarios(nx=100, ny=100):
     # --- Plot Figure 2: Quantitative Time-Series Diagnostics ---
     fig, axes = plt.subplots(1, 2, figsize=(13, 4.8))
 
-    # Panel A: Total Airborne Birds Over Time
     axes[0].plot(diag1["time"], diag1["total_airborne"] / 1e5, "b-", lw=2.2, label="Scenario A: NW Tailwind")
     axes[0].plot(diag2["time"], diag2["total_airborne"] / 1e5, "r--", lw=2.2, label="Scenario B: Westerly Crosswind")
     axes[0].axvline(5.5, color="gray", ls=":", label="Northern Inflow Cutoff (t = 5.5 hr)")
@@ -74,7 +74,6 @@ def run_weather_scenarios(nx=100, ny=100):
     axes[0].legend(fontsize=8.5)
     axes[0].grid(True, alpha=0.4)
 
-    # Panel B: Peak Corridor Density Over Time
     axes[1].plot(diag1["time"], diag1["peak_density"], "b-", lw=2.2, label="Scenario A: NW Tailwind")
     axes[1].plot(diag2["time"], diag2["peak_density"], "r--", lw=2.2, label="Scenario B: Westerly Crosswind")
     axes[1].axvline(6.5, color="green", ls="-.", label="Dawn Landing Begins (t = 6.5 hr)")
@@ -94,8 +93,8 @@ def run_weather_scenarios(nx=100, ny=100):
 def run_cfd_verification():
     """
     Performs two core numerical verification checks from Week 6 and Week 8:
-      1. Grid Convergence Study (50x50, 100x100, 150x150) + Richardson Extrapolation
-      2. RK4 CFL Stability Limit Test (CFL = 0.8 vs 2.6 vs 3.2)
+      1. Grid Convergence Study (50x50, 100x100, 150x150) + Richardson Extrapolation & GCI
+      2. RK4 CFL Stability Limit Test (CFL = 0.5 vs 0.9 vs 2.3)
     """
     print("\n--- Running Week 8 Grid Convergence Study ---")
     grid_ns = [50, 100, 150]
@@ -106,14 +105,13 @@ def run_cfd_verification():
     for N in grid_ns:
         dom = MigrationDomain(nx=N, ny=N, lx=400.0, ly=400.0)
         u, v, _, _ = dom.compute_velocity_field(
-            bird_airspeed=28.0, heading_deg=228.0, wind_u=-6.0, wind_v=-10.0, drift_alpha=0.65
+            bird_airspeed=36.0, heading_deg=222.0, wind_u=-8.0, wind_v=-12.0, drift_alpha=0.55
         )
         rho0 = dom.initial_density()
         sol = MigrationSolver(dom, diffusion_coeff=8.0, cfl=0.8)
         snaps, diag = sol.solve(rho0, u, v, t_end=6.0, save_times=(6.0,), enable_dawn_landing=False)
 
         rho_6h = snaps[6.0]
-        # Extract East-West density cross-section at y = 200 km (latitude of Philadelphia)
         j_mid = N // 2
         slice_profiles[N] = (dom.x, rho_6h[j_mid, :])
         peak_values.append(np.max(rho_6h))
@@ -121,23 +119,20 @@ def run_cfd_verification():
         print(f"  Grid {N:3d}x{N:3d} (dx={dom.dx:5.2f} km): Peak = {peak_values[-1]:6.2f} birds/km², "
               f"Total Aloft = {total_mass_values[-1]:,.0f} birds")
 
-    # Richardson Extrapolation estimate using Coarse (50), Medium (100), Fine (150)
-    # Refinement ratios: r21 = dx_50 / dx_100 ~ 2.0, r32 = dx_100 / dx_150 ~ 1.5
+    # Richardson Extrapolation & Grid Convergence Index (Week 8, Slide 40-41)
     F1, F2, F3 = peak_values[0], peak_values[1], peak_values[2]
+    r32 = 1.5
     if (F3 - F2) * (F2 - F1) > 0:
-        p_est = np.log(abs((F2 - F1) / (F3 - F2))) / np.log(1.5)
-        p_est = np.clip(p_est, 0.5, 4.0)
-        f_exact = F3 + (F3 - F2) / (1.5**p_est - 1.0)
-        print(f"  Richardson Extrapolated Peak Density: {f_exact:.2f} birds/km² (estimated order p ≈ {p_est:.2f})")
-    else:
-        f_exact = F3
-        print(f"  Fine-grid Peak Density: {F3:.2f} birds/km²")
+        p_est = np.clip(np.log(abs((F2 - F1) / (F3 - F2))) / np.log(r32), 0.5, 4.0)
+        f_exact = F3 + (F3 - F2) / (r32**p_est - 1.0)
+        gci_fine = 1.25 * abs((F3 - F2) / F3) / (r32**p_est - 1.0) * 100.0
+        print(f"  Richardson Extrapolated Peak Density: {f_exact:.2f} birds/km² (p ≈ {p_est:.2f}, GCI_fine = {gci_fine:.2f}%)")
 
     # --- Week 6 CFL Stability Test ---
     print("\n--- Running Week 6 RK4 CFL Stability Verification ---")
     dom_test = MigrationDomain(nx=80, ny=80, lx=400.0, ly=400.0)
     u_t, v_t, _, _ = dom_test.compute_velocity_field(
-        bird_airspeed=28.0, heading_deg=228.0, wind_u=-6.0, wind_v=-10.0, drift_alpha=0.65
+        bird_airspeed=36.0, heading_deg=222.0, wind_u=-8.0, wind_v=-12.0, drift_alpha=0.55
     )
     rho0_t = dom_test.initial_density()
 
@@ -146,7 +141,6 @@ def run_cfd_verification():
     for cfl_val in cfl_cases:
         sol_cfl = MigrationSolver(dom_test, diffusion_coeff=8.0, cfl=cfl_val)
         _, diag_cfl = sol_cfl.solve(rho0_t, u_t, v_t, t_end=3.0, save_times=(), enable_dawn_landing=False)
-        # Cap values for clean log plotting if blow-up occurs
         peaks = np.minimum(diag_cfl["peak_density"], 1e12)
         cfl_histories[cfl_val] = (diag_cfl["time"], peaks)
         status = "STABLE" if peaks[-1] < 500.0 else "UNSTABLE (BLOW-UP)"
@@ -155,7 +149,6 @@ def run_cfd_verification():
     # --- Plot Figure 3: Grid Convergence & CFL Stability ---
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
-    # Panel A: Grid Convergence Cross-Section at y = 200 km
     styles = {50: ("r--", "Coarse (50×50, dx=8.16 km)"),
               100: ("b-.", "Medium (100×100, dx=4.04 km)"),
               150: ("k-", "Fine (150×150, dx=2.68 km)")}
@@ -169,7 +162,6 @@ def run_cfd_verification():
     axes[0].legend()
     axes[0].grid(True, alpha=0.4)
 
-    # Panel B: CFL Stability Comparison
     cfl_styles = {
         0.5: ("g-", "CFL = 0.5 (Stable)"),
         0.9: ("b--", "CFL = 0.9 (Stable, within 2D ADR limit)"),
@@ -197,7 +189,9 @@ if __name__ == "__main__":
     print("=================================================================")
     run_weather_scenarios(nx=100, ny=100)
     run_cfd_verification()
+    run_validation()
     print("\nAll figures saved successfully:")
     print("  1. fig1_weather_scenarios.png")
     print("  2. fig2_migration_diagnostics.png")
     print("  3. fig3_cfd_verification.png")
+    print("  4. fig4_real_world_validation.png")
